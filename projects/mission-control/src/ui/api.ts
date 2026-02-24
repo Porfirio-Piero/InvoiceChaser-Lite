@@ -58,6 +58,14 @@ export async function updateTask(taskId: string, patch: Record<string, unknown>,
   })
 }
 
+export async function syncTaskMetadata(taskId: string, actorId = 'botfather'): Promise<{ ok: boolean; task?: Record<string, unknown>; error?: string }> {
+  return readJson('/api/tasks/sync-metadata', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ taskId, actorId }),
+  })
+}
+
 export async function deleteTask(taskId: string, actorId = 'botfather'): Promise<{ ok: boolean }> {
   return readJson('/api/tasks/delete', {
     method: 'POST',

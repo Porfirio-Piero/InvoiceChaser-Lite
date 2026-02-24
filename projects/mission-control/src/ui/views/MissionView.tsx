@@ -1,307 +1,250 @@
 import React from 'react'
-import { createTask, fetchHeartbeatState, fetchOrg, fetchRegistry, fetchTasks, runHeartbeat, updateTask } from '../api'
+import { createTask, fetchHeartbeatState, fetchOrg, fetchRegistry, fetchTasks, runHeartbeat, syncTaskMetadata, updateTask } from '../api'
 import type { TaskMasterTask } from '../types'
 
-type Snapshot = {
-  agents: number
-  inProgress: number
-  pendingApprovals: number
-  blocked: number
+type LaneKey =
+  | 'Backlog'
+  | 'Intake'
+  | 'Approved'
+  | 'Planned'
+  | 'In Progress'
+  | 'QA'
+  | 'Security Review'
+  | 'Ready to Deploy'
+  | 'Deployed'
+  | 'Done'
+  | 'Blocked'
+
+const LANES: LaneKey[] = [
+  'Backlog',
+  'Intake',
+  'Approved',
+  'Planned',
+  'In Progress',
+  'QA',
+  'Security Review',
+  'Ready to Deploy',
+  'Deployed',
+  'Done',
+  'Blocked',
+]
+
+function normalizeLane(value?: string): LaneKey {
+  const raw = String(value || '').trim().toLowerCase()
+  const map: Record<string, LaneKey> = {
+    backlog: 'Backlog',
+    intake: 'Intake',
+    approved: 'Approved',
+    planned: 'Planned',
+    'in progress': 'In Progress',
+    inprogress: 'In Progress',
+    qa: 'QA',
+    'security review': 'Security Review',
+    securityreview: 'Security Review',
+    'ready to deploy': 'Ready to Deploy',
+    readytodeploy: 'Ready to Deploy',
+    deployed: 'Deployed',
+    done: 'Done',
+    completed: 'Done',
+    blocked: 'Blocked',
+  }
+  return map[raw] || 'Backlog'
 }
 
-type LaneKey = 'Backlog' | 'In Progress' | 'Blocked' | 'Completed'
-const LANES: LaneKey[] = ['Backlog', 'In Progress', 'Blocked', 'Completed']
-
-function normalizeLane(task: TaskMasterTask): LaneKey {
-  const s = String(task.status || task.column || 'Backlog').toLowerCase()
-  if (s.includes('progress')) return 'In Progress'
-  if (s.includes('block')) return 'Blocked'
-  if (s.includes('done') || s.includes('complete')) return 'Completed'
-  return 'Backlog'
+function getValue(task: TaskMasterTask, ...keys: string[]): string {
+  for (const key of keys) {
+    const v = (task as any)[key]
+    if (v !== undefined && v !== null && String(v).length) return String(v)
+  }
+  return ''
 }
 
-function toDelta(current: number, previous: number | null) {
-  if (previous === null) return '24h: --'
-  const diff = current - previous
-  if (diff === 0) return '24h: 0'
-  return `24h: ${diff > 0 ? '+' : ''}${diff}`
+function splitList(input: string): string[] {
+  return String(input || '')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean)
 }
 
-function heartbeatStatusLabel(heartbeat: any): 'Healthy' | 'Issues' | 'No Data' {
-  const detections = Array.isArray(heartbeat?.detections) ? heartbeat.detections : []
-  if (!detections.length || detections.includes('NO_DATA_YET')) return 'No Data'
-  if (detections.includes('HEALTHY')) return 'Healthy'
-  return 'Issues'
+function joinList(input?: string[]): string {
+  return Array.isArray(input) ? input.join(', ') : ''
+}
+
+function ciBadgeClass(ci: string) {
+  const v = ci.toLowerCase()
+  if (v.includes('pass') || v.includes('success') || v.includes('green')) return 'mc-badge-good'
+  if (v.includes('run') || v.includes('pending')) return 'mc-badge-warn'
+  if (v.includes('fail') || v.includes('error') || v.includes('red')) return 'mc-badge-bad'
+  return ''
+}
+
+function prBadgeClass(pr: string) {
+  const v = pr.toLowerCase()
+  if (v.includes('approved') || v.includes('merged')) return 'mc-badge-good'
+  if (v.includes('open')) return 'mc-badge-warn'
+  if (v.includes('closed')) return 'mc-badge-bad'
+  return ''
 }
 
 export function MissionView() {
   const [loading, setLoading] = React.useState(true)
   const [err, setErr] = React.useState<string | null>(null)
-  const [snapshot, setSnapshot] = React.useState<any>(null)
   const [tasks, setTasks] = React.useState<TaskMasterTask[]>([])
-  const [draggingId, setDraggingId] = React.useState<string | null>(null)
-  const [selectedId, setSelectedId] = React.useState<string | null>(null)
   const [agentOptions, setAgentOptions] = React.useState<string[]>([])
+  const [expanded, setExpanded] = React.useState<Record<string, boolean>>({})
   const [showQuickAdd, setShowQuickAdd] = React.useState(false)
-  const [newTitle, setNewTitle] = React.useState('')
-  const [newOwner, setNewOwner] = React.useState('')
-  const [newPriority, setNewPriority] = React.useState('medium')
-  const [newNotes, setNewNotes] = React.useState('')
-  const [expandedCardId, setExpandedCardId] = React.useState<string | null>(null)
-  const [inlineSavingId, setInlineSavingId] = React.useState<string | null>(null)
-  const [popoutTaskId, setPopoutTaskId] = React.useState<string | null>(null)
-  const prevRef = React.useRef<Snapshot | null>(null)
+  const [savingId, setSavingId] = React.useState<string | null>(null)
+  const [syncingId, setSyncingId] = React.useState<string | null>(null)
+  const [draggingId, setDraggingId] = React.useState<string | null>(null)
+  const [transitionError, setTransitionError] = React.useState<string | null>(null)
+  const [heartbeat, setHeartbeat] = React.useState<any>(null)
+
+  const [newTask, setNewTask] = React.useState({
+    title: '',
+    ownerAgent: '',
+    priority: 'medium',
+    repo: '',
+    acceptance_criteria: '',
+    notes: '',
+  })
+
+  const [filters, setFilters] = React.useState({
+    search: '',
+    agent: 'all',
+    repo: 'all',
+    status: 'all',
+    priority: 'all',
+  })
 
   const refresh = React.useCallback(async () => {
     setLoading(true)
     try {
-      const [registry, org, tasksRes, heartbeat] = await Promise.all([
+      const [registry, org, taskRes, hbRes] = await Promise.all([
         fetchRegistry(),
         fetchOrg(),
         fetchTasks(),
         fetchHeartbeatState(),
       ])
-
-      const taskList = tasksRes.tasks || []
-      setTasks(taskList)
+      void registry
+      const list = (taskRes.tasks || []).map((task) => ({ ...task, status: normalizeLane(getValue(task, 'status', 'column')) }))
+      setTasks(list)
       setAgentOptions((org?.agents || []).map((a: any) => String(a.id)).filter(Boolean))
-      if (!selectedId && taskList[0]?.id) setSelectedId(taskList[0].id)
-      const blocked = taskList.filter((t) => (t.status || '').toLowerCase().includes('blocked')).length
-      const inProgress = taskList.filter((t) => (t.status || '').toLowerCase().includes('progress')).length
-      const pendingApprovals = taskList.filter((t) => {
-        const s = (t.status || '').toLowerCase()
-        return s.includes('approval') || s.includes('pending approval')
-      }).length
-      const agents = org?.agents?.length || 0
-
-      const current: Snapshot = { agents, inProgress, pendingApprovals, blocked }
-      const previous = prevRef.current
-      prevRef.current = current
-
-      setSnapshot({
-        registry,
-        org,
-        heartbeat: heartbeat.state,
-        current,
-        previous,
-      })
+      setHeartbeat(hbRes?.state || null)
+      setTransitionError(null)
       setErr(null)
     } catch (e) {
       setErr(String(e))
     } finally {
       setLoading(false)
     }
-  }, [selectedId])
+  }, [])
 
   React.useEffect(() => {
     refresh()
   }, [refresh])
 
-  React.useEffect(() => {
-    function syncPopoutFromHash() {
-      const hash = window.location.hash || ''
-      const qIndex = hash.indexOf('?')
-      if (qIndex < 0) {
-        setPopoutTaskId(null)
-        return
-      }
-      const queryString = hash.slice(qIndex + 1)
-      const params = new URLSearchParams(queryString)
-      const taskId = params.get('editTask')
-      setPopoutTaskId(taskId || null)
-      if (taskId) {
-        setSelectedId(taskId)
-        setExpandedCardId(taskId)
-      }
+  const repoOptions = React.useMemo(() => {
+    const set = new Set<string>()
+    for (const t of tasks) {
+      const repo = getValue(t, 'repo')
+      if (repo) set.add(repo)
     }
-    syncPopoutFromHash()
-    window.addEventListener('hashchange', syncPopoutFromHash)
-    return () => window.removeEventListener('hashchange', syncPopoutFromHash)
-  }, [])
+    return Array.from(set).sort()
+  }, [tasks])
 
-  const heartbeat = snapshot?.heartbeat || {}
-  const heartbeatStatus = heartbeatStatusLabel(heartbeat)
-  const statusClass =
-    heartbeatStatus === 'Healthy'
-      ? 'mc-badge-good'
-      : heartbeatStatus === 'Issues'
-        ? 'mc-badge-bad'
-        : 'mc-badge-warn'
+  const filtered = React.useMemo(() => {
+    const s = filters.search.trim().toLowerCase()
+    return tasks.filter((t) => {
+      const lane = normalizeLane(getValue(t, 'status', 'column'))
+      const owner = getValue(t, 'ownerAgent', 'owner_agent')
+      const repo = getValue(t, 'repo')
+      const priority = getValue(t, 'priority').toLowerCase()
+      const hay = `${t.id} ${getValue(t, 'title')} ${owner} ${repo} ${getValue(t, 'description')} ${getValue(t, 'notes')}`.toLowerCase()
 
-  const cardData = [
-    { key: 'agents', label: 'Agents', icon: 'AG', value: snapshot?.current?.agents ?? (loading ? '...' : 0) },
-    { key: 'inProgress', label: 'In Progress', icon: 'IP', value: snapshot?.current?.inProgress ?? (loading ? '...' : 0) },
-    { key: 'pendingApprovals', label: 'Pending Approvals', icon: 'AP', value: snapshot?.current?.pendingApprovals ?? (loading ? '...' : 0) },
-    { key: 'blocked', label: 'Blocked', icon: 'BL', value: snapshot?.current?.blocked ?? (loading ? '...' : 0) },
-  ] as const
+      if (s && !hay.includes(s)) return false
+      if (filters.agent !== 'all' && owner !== filters.agent) return false
+      if (filters.repo !== 'all' && repo !== filters.repo) return false
+      if (filters.status !== 'all' && lane !== filters.status) return false
+      if (filters.priority !== 'all' && priority !== filters.priority) return false
+      return true
+    })
+  }, [tasks, filters])
 
   const grouped = React.useMemo(() => {
     const map: Record<LaneKey, TaskMasterTask[]> = {
       Backlog: [],
+      Intake: [],
+      Approved: [],
+      Planned: [],
       'In Progress': [],
+      QA: [],
+      'Security Review': [],
+      'Ready to Deploy': [],
+      Deployed: [],
+      Done: [],
       Blocked: [],
-      Completed: [],
     }
-    for (const task of tasks) map[normalizeLane(task)].push(task)
+    for (const task of filtered) map[normalizeLane(getValue(task, 'status', 'column'))].push(task)
     return map
-  }, [tasks])
+  }, [filtered])
 
-  const displayGrouped = React.useMemo(() => {
-    if (!popoutTaskId) return grouped
-    const filtered: Record<LaneKey, TaskMasterTask[]> = {
-      Backlog: [],
-      'In Progress': [],
-      Blocked: [],
-      Completed: [],
-    }
-    for (const lane of LANES) {
-      filtered[lane] = grouped[lane].filter((t) => t.id === popoutTaskId)
-    }
-    return filtered
-  }, [grouped, popoutTaskId])
+  const metrics = React.useMemo(() => {
+    const inProgress = tasks.filter((t) => normalizeLane(getValue(t, 'status', 'column')) === 'In Progress').length
+    const blocked = tasks.filter((t) => normalizeLane(getValue(t, 'status', 'column')) === 'Blocked').length
+    const pendingApprovals = tasks.filter((t) => normalizeLane(getValue(t, 'status', 'column')) === 'Approved' || normalizeLane(getValue(t, 'status', 'column')) === 'Security Review').length
+    return { agents: agentOptions.length, inProgress, pendingApprovals, blocked }
+  }, [tasks, agentOptions])
 
-  const selectedTask = selectedId ? tasks.find((t) => t.id === selectedId) || null : null
-  const [draft, setDraft] = React.useState<{
-    id: string
-    title: string
-    ownerAgent: string
-    priority: string
-    description: string
-    dueDate: string
-    approvalState: string
-    blockerText: string
-    flowStage: string
-    tagsInput: string
-    notes: string
-    status: LaneKey
-  } | null>(null)
-
-  React.useEffect(() => {
-    if (!selectedTask) {
-      setDraft(null)
-      return
-    }
-    setDraft({
-      id: selectedTask.id,
-      title: String(selectedTask.title || ''),
-      ownerAgent: String(selectedTask.ownerAgent || ''),
-      priority: String(selectedTask.priority || 'medium'),
-      description: String(selectedTask.description || ''),
-      dueDate: String(selectedTask.dueDate || ''),
-      approvalState: String(selectedTask.approvalState || 'pending'),
-      blockerText: String(selectedTask.blockerText || ''),
-      flowStage: String(selectedTask.flowStage || 'intake'),
-      tagsInput: Array.isArray(selectedTask.tags) ? selectedTask.tags.join(', ') : '',
-      notes: String(selectedTask.notes || ''),
-      status: normalizeLane(selectedTask),
-    })
-  }, [selectedTask?.id, selectedTask?.title, selectedTask?.ownerAgent, selectedTask?.priority, selectedTask?.description, selectedTask?.dueDate, selectedTask?.approvalState, selectedTask?.blockerText, selectedTask?.flowStage, selectedTask?.notes, selectedTask?.status, selectedTask?.column, selectedTask?.tags])
-
-  async function addMissionTask() {
-    if (!newTitle.trim()) return
-    const res = await createTask({
-      title: newTitle.trim(),
-      status: 'Backlog',
-      priority: newPriority,
-      ownerAgent: newOwner.trim(),
-      notes: newNotes.trim(),
-      actorId: 'botfather',
-    })
-    const id = String((res as any)?.task?.id || '')
-    setNewTitle('')
-    setNewOwner('')
-    setNewPriority('medium')
-    setNewNotes('')
-    setShowQuickAdd(false)
-    await refresh()
-    if (id) setSelectedId(id)
-  }
-
-  async function saveMissionDraft() {
-    if (!draft || !draft.title.trim()) return
-    await updateTask(draft.id, {
-      title: draft.title.trim(),
-      ownerAgent: draft.ownerAgent.trim(),
-      priority: draft.priority,
-      description: draft.description.trim(),
-      dueDate: draft.dueDate || null,
-      approvalState: draft.approvalState,
-      blockerText: draft.blockerText.trim(),
-      flowStage: draft.flowStage.trim(),
-      tags: draft.tagsInput.split(',').map((x) => x.trim()).filter(Boolean),
-      notes: draft.notes,
-      status: draft.status,
-      column: draft.status,
-    }, 'botfather')
-    await refresh()
-  }
-
-  async function saveInlineCard(taskId: string, patch: Record<string, unknown>) {
-    setInlineSavingId(taskId)
+  async function saveTaskPatch(taskId: string, patch: Record<string, unknown>) {
+    setSavingId(taskId)
     try {
-      await updateTask(taskId, patch, 'botfather')
+      const res = await updateTask(taskId, patch, 'botfather')
+      if (!(res as any).ok) throw new Error('update failed')
+      setTransitionError(null)
+      await refresh()
+    } catch (e: any) {
+      setTransitionError(String(e?.message || e))
+    } finally {
+      setSavingId(null)
+    }
+  }
+
+  async function moveTask(taskId: string, lane: LaneKey) {
+    await saveTaskPatch(taskId, { status: lane, column: lane })
+  }
+
+  async function addTask() {
+    if (!newTask.title.trim()) return
+    try {
+      await createTask({
+        title: newTask.title.trim(),
+        ownerAgent: newTask.ownerAgent.trim(),
+        priority: newTask.priority,
+        status: 'Intake',
+        notes: newTask.notes,
+        acceptance_criteria: newTask.acceptance_criteria,
+        repo: newTask.repo,
+        actorId: 'botfather',
+      } as any)
+      setNewTask({ title: '', ownerAgent: '', priority: 'medium', repo: '', acceptance_criteria: '', notes: '' })
+      setShowQuickAdd(false)
+      await refresh()
+    } catch (e) {
+      setErr(String(e))
+    }
+  }
+
+  async function syncMetadata(taskId: string) {
+    setSyncingId(taskId)
+    try {
+      await syncTaskMetadata(taskId, 'botfather')
       await refresh()
     } finally {
-      setInlineSavingId(null)
+      setSyncingId(null)
     }
   }
 
-  if (popoutTaskId) {
-    return (
-      <div className="mc-pane mc-mission-shell" style={{ maxWidth: 1100, margin: '0 auto' }}>
-        <div className="mc-pane-header mc-mission-header">
-          <div>
-            <div className="mc-mission-title">Task Editor</div>
-            <div className="mc-mission-subtitle">{popoutTaskId}</div>
-            <div className="mc-subtle">Focused card editor. Main Mission board remains open in the background window.</div>
-          </div>
-          <div className="mc-actions">
-            <button className="mc-btn" onClick={() => void refresh()}>Refresh</button>
-            <button className="mc-btn mc-btn-primary-glow" onClick={() => window.close()}>Close Window</button>
-          </div>
-        </div>
-
-        {err ? <div className="mc-error">{err}</div> : null}
-
-        <div className="mc-detail">
-          {!draft ? (
-            <div className="mc-subtle">Loading selected task...</div>
-          ) : (
-            <div className="mc-inline-form" style={{ gridTemplateColumns: '1fr 1fr 130px 160px' }}>
-              <input value={draft.title} onChange={(e) => setDraft((s) => (s ? { ...s, title: e.target.value } : s))} placeholder="Title" />
-              <input list="mission-agent-options-2" value={draft.ownerAgent} onChange={(e) => setDraft((s) => (s ? { ...s, ownerAgent: e.target.value } : s))} placeholder="Owner agent" />
-              <datalist id="mission-agent-options-2">
-                {agentOptions.map((id) => <option key={id} value={id} />)}
-              </datalist>
-              <select value={draft.priority} onChange={(e) => setDraft((s) => (s ? { ...s, priority: e.target.value } : s))}>
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-              </select>
-              <select value={draft.status} onChange={(e) => setDraft((s) => (s ? { ...s, status: e.target.value as LaneKey } : s))}>
-                {LANES.map((lane) => <option key={lane} value={lane}>{lane}</option>)}
-              </select>
-              <input value={draft.description} onChange={(e) => setDraft((s) => (s ? { ...s, description: e.target.value } : s))} placeholder="Description" />
-              <input type="date" value={draft.dueDate} onChange={(e) => setDraft((s) => (s ? { ...s, dueDate: e.target.value } : s))} />
-              <select value={draft.approvalState} onChange={(e) => setDraft((s) => (s ? { ...s, approvalState: e.target.value } : s))}>
-                <option value="pending">approval: pending</option>
-                <option value="required">approval: required</option>
-                <option value="approved">approval: approved</option>
-                <option value="rejected">approval: rejected</option>
-              </select>
-              <input value={draft.flowStage} onChange={(e) => setDraft((s) => (s ? { ...s, flowStage: e.target.value } : s))} placeholder="Flow stage" />
-              <input value={draft.blockerText} onChange={(e) => setDraft((s) => (s ? { ...s, blockerText: e.target.value } : s))} placeholder="Blocker text" style={{ gridColumn: '1 / -1' }} />
-              <input value={draft.tagsInput} onChange={(e) => setDraft((s) => (s ? { ...s, tagsInput: e.target.value } : s))} placeholder="Tags (comma-separated)" style={{ gridColumn: '1 / -1' }} />
-              <textarea className="mc-editor" style={{ gridColumn: '1 / -1', minHeight: 160 }} value={draft.notes} onChange={(e) => setDraft((s) => (s ? { ...s, notes: e.target.value } : s))} placeholder="Notes" />
-              <div className="mc-actions" style={{ gridColumn: '1 / -1' }}>
-                <button className="mc-btn mc-btn-primary-glow" onClick={() => void saveMissionDraft()}>Save</button>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-    )
-  }
+  const heartbeatStatus = Array.isArray(heartbeat?.detections) && heartbeat.detections.includes('HEALTHY') ? 'Healthy' : heartbeat?.detections?.length ? 'Issues' : 'No Data'
 
   return (
     <div className="mc-pane mc-mission-shell">
@@ -309,231 +252,198 @@ export function MissionView() {
         <div>
           <div className="mc-mission-title">Mission Control</div>
           <div className="mc-mission-subtitle">BotFather Command Center</div>
-          <div className="mc-subtle">Runtime command and execution lanes</div>
+          <div className="mc-subtle">Kanban 2.0 engineering operations board</div>
         </div>
         <div className="mc-actions">
-          <button className="mc-btn" onClick={() => setShowQuickAdd((s) => !s)}>{showQuickAdd ? 'Close Add Task' : 'Add New Task'}</button>
-          <button className="mc-btn mc-btn-outline" onClick={refresh}>Refresh</button>
-          <button
-            className="mc-btn mc-btn-primary-glow"
-            onClick={async () => {
-              await runHeartbeat()
-              await refresh()
-            }}
-          >
-            Run Heartbeat
-          </button>
+          <button className="mc-btn" onClick={() => setShowQuickAdd((v) => !v)}>{showQuickAdd ? 'Close Quick Add' : 'Quick Add Task'}</button>
+          <button className="mc-btn mc-btn-outline" onClick={() => void refresh()}>Refresh</button>
+          <button className="mc-btn mc-btn-primary-glow" onClick={async () => { await runHeartbeat(); await refresh() }}>Run Heartbeat</button>
         </div>
       </div>
 
       {err ? <div className="mc-error">{err}</div> : null}
+      {transitionError ? <div className="mc-error">{transitionError}</div> : null}
 
       <div className="mc-metric-grid">
-        {cardData.map((card, idx) => (
-          <article key={card.key} className={`mc-metric-card mc-mission-stat mc-mission-stat-${idx + 1}`}>
-            <div className="mc-metric-top">
-              <span className="mc-metric-icon">{card.icon}</span>
-              <span className="mc-metric-delta">
-                {toDelta(
-                  Number(snapshot?.current?.[card.key] ?? 0),
-                  snapshot?.previous ? Number((snapshot.previous as any)[card.key]) : null
-                )}
-              </span>
-            </div>
-            <div className="mc-metric-value">{card.value}</div>
-            <div className="mc-metric-label">{card.label}</div>
-          </article>
-        ))}
+        <article className="mc-metric-card mc-mission-stat mc-mission-stat-1"><div className="mc-metric-value">{metrics.agents}</div><div className="mc-metric-label">Agents</div></article>
+        <article className="mc-metric-card mc-mission-stat mc-mission-stat-2"><div className="mc-metric-value">{metrics.inProgress}</div><div className="mc-metric-label">In Progress</div></article>
+        <article className="mc-metric-card mc-mission-stat mc-mission-stat-3"><div className="mc-metric-value">{metrics.pendingApprovals}</div><div className="mc-metric-label">Pending Approvals</div></article>
+        <article className="mc-metric-card mc-mission-stat mc-mission-stat-4"><div className="mc-metric-value">{metrics.blocked}</div><div className="mc-metric-label">Blocked</div></article>
       </div>
 
-      <section className="mc-heartbeat-panel">
+      <section className="mc-heartbeat-panel" style={{ marginBottom: 8 }}>
         <div className="mc-heartbeat-left">
-          <div className="mc-wave">
-            <span />
-            <span />
-            <span />
-            <span />
-            <span />
-            <span />
-          </div>
           <div className="mc-heartbeat-meta">
-            <div><strong>Last Run:</strong> {heartbeat?.lastRunAt || heartbeat?.at || 'No data yet'}</div>
-            <div><strong>Duration:</strong> {heartbeat?.durationMs ? `${heartbeat.durationMs}ms` : '--'}</div>
-            <div><strong>Status:</strong> <span className={`mc-badge ${statusClass}`}>{heartbeatStatus}</span></div>
+            <div><strong>Status:</strong> <span className={`mc-badge ${heartbeatStatus === 'Healthy' ? 'mc-badge-good' : heartbeatStatus === 'Issues' ? 'mc-badge-bad' : 'mc-badge-warn'}`}>{heartbeatStatus}</span></div>
+            <div><strong>Last run:</strong> {heartbeat?.lastRunAt || heartbeat?.at || 'No data yet'}</div>
+            <div><strong>Detections:</strong> {(heartbeat?.detections || []).join(', ') || 'none'}</div>
           </div>
         </div>
-
         <div className="mc-heartbeat-right">
-          <details open>
-            <summary>Detections</summary>
-            <pre className="mc-notes">{JSON.stringify(heartbeat?.detections || [], null, 2)}</pre>
-          </details>
-          <details>
-            <summary>Actions taken</summary>
-            <pre className="mc-notes">{JSON.stringify(heartbeat?.actions || [], null, 2)}</pre>
-          </details>
-          <details>
-            <summary>Summary</summary>
-            <pre className="mc-notes">{JSON.stringify({ runId: heartbeat?.runId, reason: heartbeat?.reason, result: heartbeat?.result }, null, 2)}</pre>
-          </details>
-          <button className="mc-btn" onClick={() => { window.location.hash = '/logs?event=heartbeat' }}>
-            View Full Log
-          </button>
+          <div className="mc-subtle">Board transitions are gate-validated against PR, CI, QA, security, and deployment evidence.</div>
         </div>
       </section>
 
-      <section className="mc-block" style={{ margin: 12 }}>
-        <div className="mc-pane-header" style={{ paddingLeft: 0, paddingRight: 0 }}>
-          <div>
-            <div className="mc-h1">Mission Kanban</div>
-            <div className="mc-subtle">Single source task board: drag lanes, add tasks, assign owners, and edit cards inline</div>
-          </div>
-        </div>
-
-        {showQuickAdd ? (
-          <div className="mc-inline-form" style={{ gridTemplateColumns: '2fr 1fr 130px auto', marginBottom: 10 }}>
-            <input value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder="New task title" />
-            <input list="mission-agent-options" value={newOwner} onChange={(e) => setNewOwner(e.target.value)} placeholder="Owner agent" />
-            <datalist id="mission-agent-options">
-              {agentOptions.map((id) => <option key={id} value={id} />)}
-            </datalist>
-            <select value={newPriority} onChange={(e) => setNewPriority(e.target.value)}>
+      {showQuickAdd ? (
+        <section className="mc-block" style={{ margin: '0 12px 12px 12px' }}>
+          <div className="mc-inline-form" style={{ gridTemplateColumns: '2fr 1fr 140px 1fr auto' }}>
+            <input value={newTask.title} onChange={(e) => setNewTask((s) => ({ ...s, title: e.target.value }))} placeholder="Task title" />
+            <input list="agent-options" value={newTask.ownerAgent} onChange={(e) => setNewTask((s) => ({ ...s, ownerAgent: e.target.value }))} placeholder="Owner agent" />
+            <select value={newTask.priority} onChange={(e) => setNewTask((s) => ({ ...s, priority: e.target.value }))}>
               <option value="low">low</option>
               <option value="medium">medium</option>
               <option value="high">high</option>
             </select>
-            <button className="mc-btn mc-btn-primary-glow" onClick={() => void addMissionTask()}>Create</button>
-            <textarea className="mc-editor" style={{ gridColumn: '1 / -1', minHeight: 80 }} value={newNotes} onChange={(e) => setNewNotes(e.target.value)} placeholder="Optional context. PM will auto-flesh." />
+            <input value={newTask.repo} onChange={(e) => setNewTask((s) => ({ ...s, repo: e.target.value }))} placeholder="Repo" />
+            <button className="mc-btn mc-btn-primary-glow" onClick={() => void addTask()}>Create in Intake</button>
+            <textarea className="mc-editor" style={{ gridColumn: '1 / -1', minHeight: 72 }} value={newTask.acceptance_criteria} onChange={(e) => setNewTask((s) => ({ ...s, acceptance_criteria: e.target.value }))} placeholder="Acceptance criteria" />
+            <textarea className="mc-editor" style={{ gridColumn: '1 / -1', minHeight: 72 }} value={newTask.notes} onChange={(e) => setNewTask((s) => ({ ...s, notes: e.target.value }))} placeholder="Context and scope" />
           </div>
-        ) : null}
+        </section>
+      ) : null}
 
+      <section className="mc-block" style={{ margin: '0 12px 12px 12px' }}>
+        <div className="mc-kanban-filterbar">
+          <input value={filters.search} onChange={(e) => setFilters((s) => ({ ...s, search: e.target.value }))} placeholder="Search task, owner, repo, notes" />
+          <select value={filters.agent} onChange={(e) => setFilters((s) => ({ ...s, agent: e.target.value }))}>
+            <option value="all">All agents</option>
+            {agentOptions.map((id) => <option key={id} value={id}>{id}</option>)}
+          </select>
+          <select value={filters.repo} onChange={(e) => setFilters((s) => ({ ...s, repo: e.target.value }))}>
+            <option value="all">All repos</option>
+            {repoOptions.map((repo) => <option key={repo} value={repo}>{repo}</option>)}
+          </select>
+          <select value={filters.status} onChange={(e) => setFilters((s) => ({ ...s, status: e.target.value }))}>
+            <option value="all">All status</option>
+            {LANES.map((lane) => <option key={lane} value={lane}>{lane}</option>)}
+          </select>
+          <select value={filters.priority} onChange={(e) => setFilters((s) => ({ ...s, priority: e.target.value }))}>
+            <option value="all">All priority</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+          </select>
+        </div>
+      </section>
+
+      <datalist id="agent-options">
+        {agentOptions.map((id) => <option key={id} value={id} />)}
+      </datalist>
+
+      <section className="mc-block" style={{ margin: '0 12px 12px 12px' }}>
         <div className="mc-board mc-mission-board">
           {LANES.map((lane) => (
             <div
               key={lane}
               className="mc-col mc-col-drop"
               onDragOver={(e) => e.preventDefault()}
-              onDrop={async (e) => {
+              onDrop={(e) => {
                 e.preventDefault()
                 const taskId = e.dataTransfer.getData('text/task-id')
-                if (!taskId) return
-                await updateTask(taskId, { status: lane, column: lane }, 'botfather')
-                await refresh()
+                if (taskId) void moveTask(taskId, lane)
                 setDraggingId(null)
               }}
             >
               <div className="mc-col-title">
                 <span>{lane}</span>
-                <span className="mc-col-count">{displayGrouped[lane].length}</span>
+                <span className="mc-col-count">{grouped[lane].length}</span>
               </div>
               <div className="mc-col-cards">
-                {displayGrouped[lane].map((task) => (
-                  <div
-                    key={task.id}
-                    className="mc-card mc-card-draggable"
-                    draggable
-                    onDragStart={(e) => {
-                      e.dataTransfer.setData('text/task-id', task.id)
-                      setDraggingId(task.id)
-                    }}
-                    onDragEnd={() => setDraggingId(null)}
-                    onClick={() => setSelectedId(task.id)}
-                    onDoubleClick={() => {
-                      const popupHash = `/#/mission?editTask=${encodeURIComponent(task.id)}`
-                      window.open(
-                        popupHash,
-                        `consiglio-task-${task.id}`,
-                        'popup=yes,width=1280,height=900,menubar=no,toolbar=no,location=no,status=no,resizable=yes,scrollbars=yes'
-                      )
-                    }}
-                    style={draggingId === task.id ? { opacity: 0.55 } : undefined}
-                  >
-                    <div className="mc-card-title">{task.title || task.id}</div>
-                    <div className="mc-card-meta">
-                      <span className="mc-pill">{task.id}</span>
-                      {task.priority ? <span className={`mc-pill mc-pill-priority-${String(task.priority).toLowerCase()}`}>{task.priority}</span> : null}
-                      {task.ownerAgent ? <span className="mc-pill mc-pill-owner">{task.ownerAgent}</span> : null}
-                      {task.approvalState ? <span className="mc-pill">approval:{task.approvalState}</span> : null}
-                    </div>
-                    {task.notes ? <div className="mc-subtle" style={{ marginTop: 6 }}>{String(task.notes).slice(0, 84)}</div> : null}
-                    <div className="mc-actions" style={{ marginTop: 8 }}>
-                      <button
-                        className="mc-btn"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          setExpandedCardId((x) => (x === task.id ? null : task.id))
-                        }}
-                      >
-                        {expandedCardId === task.id ? 'Close Edit' : 'Quick Edit'}
-                      </button>
-                    </div>
-                    {expandedCardId === task.id ? (
-                      <div className="mc-inline-form" style={{ gridTemplateColumns: '1fr 1fr', marginTop: 8 }}>
-                        <input
-                          list="mission-agent-options"
-                          defaultValue={String(task.ownerAgent || '')}
-                          placeholder="Owner agent"
-                          onClick={(e) => e.stopPropagation()}
-                          onBlur={(e) => void saveInlineCard(task.id, { ownerAgent: e.target.value.trim() })}
-                        />
-                        <select
-                          defaultValue={normalizeLane(task)}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => void saveInlineCard(task.id, { status: e.target.value, column: e.target.value })}
-                        >
-                          {LANES.map((x) => <option key={x} value={x}>{x}</option>)}
-                        </select>
-                        <select
-                          defaultValue={String(task.priority || 'medium')}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => void saveInlineCard(task.id, { priority: e.target.value })}
-                        >
-                          <option value="low">low</option>
-                          <option value="medium">medium</option>
-                          <option value="high">high</option>
-                        </select>
-                        <select
-                          defaultValue={String(task.approvalState || 'pending')}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => void saveInlineCard(task.id, { approvalState: e.target.value })}
-                        >
-                          <option value="pending">approval: pending</option>
-                          <option value="required">approval: required</option>
-                          <option value="approved">approval: approved</option>
-                          <option value="rejected">approval: rejected</option>
-                        </select>
-                        <input
-                          type="date"
-                          defaultValue={String(task.dueDate || '')}
-                          onClick={(e) => e.stopPropagation()}
-                          onBlur={(e) => void saveInlineCard(task.id, { dueDate: e.target.value || null })}
-                        />
-                        <input
-                          defaultValue={String(task.flowStage || '')}
-                          placeholder="Flow stage"
-                          onClick={(e) => e.stopPropagation()}
-                          onBlur={(e) => void saveInlineCard(task.id, { flowStage: e.target.value.trim() })}
-                        />
-                        <input
-                          defaultValue={String(task.blockerText || '')}
-                          placeholder="Blocker text"
-                          style={{ gridColumn: '1 / -1' }}
-                          onClick={(e) => e.stopPropagation()}
-                          onBlur={(e) => void saveInlineCard(task.id, { blockerText: e.target.value.trim() })}
-                        />
-                        <textarea
-                          className="mc-editor"
-                          style={{ gridColumn: '1 / -1', minHeight: 80 }}
-                          defaultValue={String(task.notes || '')}
-                          placeholder="Notes / updates"
-                          onClick={(e) => e.stopPropagation()}
-                          onBlur={(e) => void saveInlineCard(task.id, { notes: e.target.value })}
-                        />
-                        {inlineSavingId === task.id ? <div className="mc-subtle">Saving...</div> : null}
+                {grouped[lane].map((task) => {
+                  const id = String(task.id)
+                  const isOpen = !!expanded[id]
+                  const prStatus = getValue(task, 'pr_status', 'prStatus') || 'Open'
+                  const ciStatus = getValue(task, 'ci_status', 'ciStatus') || 'Unknown'
+                  const owner = getValue(task, 'ownerAgent', 'owner_agent')
+                  const priority = getValue(task, 'priority') || 'medium'
+                  const repo = getValue(task, 'repo')
+                  const branch = getValue(task, 'branch', 'branch_name')
+                  const prUrl = getValue(task, 'pr_url', 'prUrl')
+                  const previewUrl = getValue(task, 'preview_url', 'previewUrl')
+                  const productionUrl = getValue(task, 'production_url', 'productionUrl')
+                  const deploymentTimestamp = getValue(task, 'deployment_timestamp', 'deploymentTimestamp')
+                  const qaNotes = getValue(task, 'qa_notes', 'qaNotes')
+                  const securityNotes = getValue(task, 'security_notes', 'securityNotes')
+                  const acceptance = getValue(task, 'acceptance_criteria', 'acceptanceCriteria')
+                  const evidenceLinks = joinList((task as any).evidence_links || (task as any).evidenceLinks)
+                  const subtasks = joinList((task as any).subtasks)
+                  const swarmLogs = joinList((task as any).swarm_logs || (task as any).swarmLogs)
+
+                  return (
+                    <div
+                      key={id}
+                      className="mc-card mc-card-draggable"
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData('text/task-id', id)
+                        setDraggingId(id)
+                      }}
+                      onDragEnd={() => setDraggingId(null)}
+                      style={draggingId === id ? { opacity: 0.5 } : undefined}
+                    >
+                      <div className="mc-card-title">{getValue(task, 'title') || id}</div>
+                      <div className="mc-card-meta">
+                        <span className="mc-pill">{id}</span>
+                        <span className={`mc-pill mc-pill-priority-${priority.toLowerCase()}`}>{priority}</span>
+                        {owner ? <span className="mc-pill mc-pill-owner">{owner}</span> : null}
+                        <span className={`mc-badge ${prBadgeClass(prStatus)}`}>PR: {prStatus}</span>
+                        <span className={`mc-badge ${ciBadgeClass(ciStatus)}`}>CI: {ciStatus}</span>
                       </div>
-                    ) : null}
-                  </div>
-                ))}
+                      <div className="mc-subtle" style={{ marginTop: 6 }}>{repo ? `${repo}` : 'No repo set'} {branch ? `| ${branch}` : ''}</div>
+
+                      <div className="mc-actions" style={{ marginTop: 8 }}>
+                        <button className="mc-btn" onClick={() => setExpanded((s) => ({ ...s, [id]: !s[id] }))}>{isOpen ? 'Collapse' : 'Edit Inline'}</button>
+                        <button className="mc-btn" onClick={() => void syncMetadata(id)}>{syncingId === id ? 'Syncing...' : 'Sync GitHub/Vercel'}</button>
+                        {savingId === id ? <span className="mc-subtle">Saving...</span> : null}
+                      </div>
+
+                      {isOpen ? (
+                        <div className="mc-inline-form mc-kanban-editor-grid" style={{ marginTop: 8 }}>
+                          <input defaultValue={getValue(task, 'title')} placeholder="Title" onBlur={(e) => void saveTaskPatch(id, { title: e.target.value })} />
+                          <input list="agent-options" defaultValue={owner} placeholder="Owner agent" onBlur={(e) => void saveTaskPatch(id, { ownerAgent: e.target.value, owner_agent: e.target.value })} />
+                          <select defaultValue={priority} onChange={(e) => void saveTaskPatch(id, { priority: e.target.value })}>
+                            <option value="low">low</option>
+                            <option value="medium">medium</option>
+                            <option value="high">high</option>
+                          </select>
+                          <select defaultValue={normalizeLane(getValue(task, 'status', 'column'))} onChange={(e) => void moveTask(id, e.target.value as LaneKey)}>
+                            {LANES.map((x) => <option key={x} value={x}>{x}</option>)}
+                          </select>
+
+                          <input defaultValue={repo} placeholder="Repo" onBlur={(e) => void saveTaskPatch(id, { repo: e.target.value })} />
+                          <input defaultValue={branch} placeholder="Branch" onBlur={(e) => void saveTaskPatch(id, { branch: e.target.value, branch_name: e.target.value })} />
+                          <input defaultValue={prUrl} placeholder="PR URL" onBlur={(e) => void saveTaskPatch(id, { pr_url: e.target.value, prUrl: e.target.value })} />
+                          <select defaultValue={prStatus} onChange={(e) => void saveTaskPatch(id, { pr_status: e.target.value, prStatus: e.target.value })}>
+                            <option>Open</option>
+                            <option>Approved</option>
+                            <option>Merged</option>
+                            <option>Closed</option>
+                          </select>
+
+                          <select defaultValue={ciStatus} onChange={(e) => void saveTaskPatch(id, { ci_status: e.target.value, ciStatus: e.target.value })}>
+                            <option>Passing</option>
+                            <option>Failing</option>
+                            <option>Running</option>
+                            <option>Unknown</option>
+                          </select>
+                          <input defaultValue={previewUrl} placeholder="Preview URL" onBlur={(e) => void saveTaskPatch(id, { preview_url: e.target.value, previewUrl: e.target.value })} />
+                          <input defaultValue={productionUrl} placeholder="Production URL" onBlur={(e) => void saveTaskPatch(id, { production_url: e.target.value, productionUrl: e.target.value })} />
+                          <input defaultValue={deploymentTimestamp} placeholder="Deployment timestamp" onBlur={(e) => void saveTaskPatch(id, { deployment_timestamp: e.target.value, deploymentTimestamp: e.target.value })} />
+
+                          <textarea className="mc-editor" defaultValue={acceptance} placeholder="Acceptance criteria" onBlur={(e) => void saveTaskPatch(id, { acceptance_criteria: e.target.value, acceptanceCriteria: e.target.value })} />
+                          <textarea className="mc-editor" defaultValue={qaNotes} placeholder="QA notes" onBlur={(e) => void saveTaskPatch(id, { qa_notes: e.target.value, qaNotes: e.target.value })} />
+                          <textarea className="mc-editor" defaultValue={securityNotes} placeholder="Security notes" onBlur={(e) => void saveTaskPatch(id, { security_notes: e.target.value, securityNotes: e.target.value })} />
+                          <textarea className="mc-editor" defaultValue={getValue(task, 'description')} placeholder="Description" onBlur={(e) => void saveTaskPatch(id, { description: e.target.value })} />
+
+                          <input defaultValue={evidenceLinks} placeholder="Evidence links (comma separated)" onBlur={(e) => void saveTaskPatch(id, { evidence_links: splitList(e.target.value), evidenceLinks: splitList(e.target.value) })} />
+                          <input defaultValue={subtasks} placeholder="Subtasks (comma separated)" onBlur={(e) => void saveTaskPatch(id, { subtasks: splitList(e.target.value) })} />
+                          <textarea className="mc-editor" defaultValue={swarmLogs} placeholder="Swarm activity log (comma separated summary entries)" onBlur={(e) => void saveTaskPatch(id, { swarm_logs: splitList(e.target.value), swarmLogs: splitList(e.target.value) })} />
+                          <textarea className="mc-editor" defaultValue={getValue(task, 'notes')} placeholder="Operational notes" onBlur={(e) => void saveTaskPatch(id, { notes: e.target.value })} />
+                        </div>
+                      ) : null}
+                    </div>
+                  )
+                })}
               </div>
             </div>
           ))}

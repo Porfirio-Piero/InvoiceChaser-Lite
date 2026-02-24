@@ -838,6 +838,30 @@ html, body {
   box-shadow: 0 12px 20px rgba(0,0,0,0.28);
 }
 
+.mc-kanban-filterbar {
+  display: grid;
+  grid-template-columns: minmax(240px, 2fr) repeat(4, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.mc-kanban-filterbar input,
+.mc-kanban-filterbar select {
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid rgba(255,255,255,0.2);
+  background: rgba(0,0,0,0.22);
+  color: var(--text);
+  padding: 8px 10px;
+}
+
+.mc-kanban-editor-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.mc-kanban-editor-grid .mc-editor {
+  min-height: 88px;
+}
+
 .mc-pill-owner {
   border-color: rgba(34, 211, 238, 0.5);
   color: rgba(165, 243, 252, 0.95);
@@ -1140,6 +1164,14 @@ html, body {
   }
 
   .mc-mcp-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .mc-kanban-filterbar {
+    grid-template-columns: 1fr;
+  }
+
+  .mc-kanban-editor-grid {
     grid-template-columns: 1fr;
   }
 }

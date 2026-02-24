@@ -53,6 +53,19 @@ const ORG_VALIDATION_PATH = path.join(ORG_DIR, 'org-validation.md')
 const ST = ['green', 'yellow', 'red']
 const execAsync = promisify(execCb)
 const logStreamClients = new Set()
+const BOARD_COLUMNS = [
+  'Backlog',
+  'Intake',
+  'Approved',
+  'Planned',
+  'In Progress',
+  'QA',
+  'Security Review',
+  'Ready to Deploy',
+  'Deployed',
+  'Done',
+  'Blocked',
+]
 
 const deptHeads = ['head-of-engineering', 'head-of-infrastructure', 'head-of-product', 'head-of-security', 'head-of-marketing']
 
@@ -700,6 +713,111 @@ function parseSearchSyntax(input = '') {
   return { terms, filters }
 }
 
+function normalizeStatus(value = 'Backlog') {
+  const raw = String(value || '').trim().toLowerCase()
+  const map = {
+    backlog: 'Backlog',
+    intake: 'Intake',
+    approved: 'Approved',
+    planned: 'Planned',
+    'in progress': 'In Progress',
+    inprogress: 'In Progress',
+    qa: 'QA',
+    'security review': 'Security Review',
+    securityreview: 'Security Review',
+    'ready to deploy': 'Ready to Deploy',
+    readytodeploy: 'Ready to Deploy',
+    deployed: 'Deployed',
+    done: 'Done',
+    completed: 'Done',
+    blocked: 'Blocked',
+  }
+  return map[raw] || (BOARD_COLUMNS.includes(value) ? value : 'Backlog')
+}
+
+function ensureTaskShape(task = {}) {
+  const normalizedStatus = normalizeStatus(task.status || task.column || 'Backlog')
+  const repo = String(task.repo || task.repository || '').trim()
+  const prUrl = String(task.pr_url || task.prUrl || '').trim()
+  const previewUrl = String(task.preview_url || task.previewUrl || '').trim()
+  const productionUrl = String(task.production_url || task.productionUrl || '').trim()
+  const swarmLogs = Array.isArray(task.swarm_logs) ? task.swarm_logs : Array.isArray(task.swarmLogs) ? task.swarmLogs : []
+  const subtasks = Array.isArray(task.subtasks) ? task.subtasks : []
+  const evidenceLinks = Array.isArray(task.evidence_links) ? task.evidence_links : Array.isArray(task.evidenceLinks) ? task.evidenceLinks : []
+  return {
+    ...task,
+    status: normalizedStatus,
+    column: normalizedStatus,
+    ownerAgent: String(task.ownerAgent || task.owner_agent || ''),
+    owner_agent: String(task.owner_agent || task.ownerAgent || ''),
+    repo,
+    branch: String(task.branch || task.branch_name || '').trim(),
+    branch_name: String(task.branch_name || task.branch || '').trim(),
+    pr_url: prUrl,
+    prUrl,
+    pr_status: String(task.pr_status || task.prStatus || 'Open'),
+    prStatus: String(task.prStatus || task.pr_status || 'Open'),
+    ci_status: String(task.ci_status || task.ciStatus || 'Unknown'),
+    ciStatus: String(task.ciStatus || task.ci_status || 'Unknown'),
+    preview_url: previewUrl,
+    previewUrl,
+    production_url: productionUrl,
+    productionUrl,
+    deployment_timestamp: String(task.deployment_timestamp || task.deploymentTimestamp || ''),
+    deploymentTimestamp: String(task.deploymentTimestamp || task.deployment_timestamp || ''),
+    acceptance_criteria: String(task.acceptance_criteria || task.acceptanceCriteria || ''),
+    acceptanceCriteria: String(task.acceptanceCriteria || task.acceptance_criteria || ''),
+    qa_notes: String(task.qa_notes || task.qaNotes || ''),
+    qaNotes: String(task.qaNotes || task.qa_notes || ''),
+    security_notes: String(task.security_notes || task.securityNotes || ''),
+    securityNotes: String(task.securityNotes || task.security_notes || ''),
+    evidence_links: evidenceLinks,
+    evidenceLinks,
+    subtasks,
+    swarm_logs: swarmLogs,
+    swarmLogs,
+  }
+}
+
+function hasEvidence(task = {}) {
+  const evidence = Array.isArray(task.evidence_links) ? task.evidence_links : Array.isArray(task.evidenceLinks) ? task.evidenceLinks : []
+  return evidence.length > 0
+}
+
+function validateTransition(currentTask, nextTask) {
+  const from = normalizeStatus(currentTask?.status || currentTask?.column || 'Backlog')
+  const to = normalizeStatus(nextTask?.status || nextTask?.column || from)
+  if (from === to) return { ok: true }
+  if (to === 'Blocked') return { ok: true }
+
+  const branch = String(nextTask.branch || nextTask.branch_name || '').trim()
+  const prUrl = String(nextTask.pr_url || nextTask.prUrl || '').trim()
+  const ci = String(nextTask.ci_status || nextTask.ciStatus || '').toLowerCase()
+  const qaNotes = String(nextTask.qa_notes || nextTask.qaNotes || '').trim()
+  const securityNotes = String(nextTask.security_notes || nextTask.securityNotes || '').trim()
+  const prodUrl = String(nextTask.production_url || nextTask.productionUrl || '').trim()
+
+  if (from === 'Planned' && to === 'In Progress' && !branch) {
+    return { ok: false, error: 'Planned -> In Progress requires branch exists.' }
+  }
+  if (from === 'In Progress' && to === 'QA' && !prUrl) {
+    return { ok: false, error: 'In Progress -> QA requires PR exists.' }
+  }
+  if (from === 'QA' && to === 'Security Review' && (!(ci === 'passing' || ci === 'success' || ci === 'green') || !qaNotes)) {
+    return { ok: false, error: 'QA -> Security Review requires CI passing and QA notes.' }
+  }
+  if (from === 'Security Review' && to === 'Ready to Deploy' && !securityNotes) {
+    return { ok: false, error: 'Security Review -> Ready to Deploy requires security approval notes.' }
+  }
+  if (from === 'Ready to Deploy' && to === 'Deployed' && !prodUrl) {
+    return { ok: false, error: 'Ready to Deploy -> Deployed requires production deploy success URL.' }
+  }
+  if (from === 'Deployed' && to === 'Done' && (!prodUrl || !hasEvidence(nextTask))) {
+    return { ok: false, error: 'Deployed -> Done requires production URL and evidence links.' }
+  }
+  return { ok: true }
+}
+
 function fleshOutTaskByPM(task) {
   const marker = 'PM_FLESHED_V1'
   const notes = String(task?.notes || '')
@@ -727,7 +845,7 @@ function fleshOutTaskByPM(task) {
   ].join('\n')
 
   return {
-    ...task,
+    ...ensureTaskShape(task),
     notes: `${notes}${planningBlock}`.trim(),
     pmStatus: 'needs-tech-stack-input',
     pmFleshedAt: nowTs,
@@ -1771,7 +1889,7 @@ app.post('/api/tasks/create', async (q, r) => {
     const title = String(q.body?.title || '').trim()
     if (!title) return r.status(400).json({ ok: false, error: 'title required' })
     const actorId = String(q.body?.actorId || 'operator')
-    const status = String(q.body?.status || 'Backlog')
+    const status = normalizeStatus(String(q.body?.status || 'Backlog'))
     const priority = String(q.body?.priority || 'medium')
     const ownerAgent = String(q.body?.ownerAgent || '')
     const description = String(q.body?.description || '')
@@ -1786,7 +1904,7 @@ app.post('/api/tasks/create', async (q, r) => {
     const data = await rj(TASKMASTER, { tasks: [] })
     data.tasks = Array.isArray(data.tasks) ? data.tasks : []
     const id = q.body?.id ? String(q.body.id) : `TASK-${Date.now()}`
-    let task = {
+    let task = ensureTaskShape({
       id,
       title,
       status,
@@ -1803,7 +1921,7 @@ app.post('/api/tasks/create', async (q, r) => {
       notes,
       createdAt: now(),
       updatedAt: now(),
-    }
+    })
     task = fleshOutTaskByPM(task)
     data.tasks.push(task)
     await wj(TASKMASTER, data)
@@ -1893,7 +2011,103 @@ app.get('/api/flow/state', async (_q, r) => {
   }
   r.json({ ok: true, grouped })
 })
-app.post('/api/tasks/update', async (q, r) => { try { const d = await rj(TASKMASTER, { tasks: [] }); const i = (d.tasks || []).findIndex((x) => x.id === q.body.taskId); if (i < 0) throw new Error('task not found'); d.tasks[i] = { ...d.tasks[i], ...(q.body.patch || {}), updatedAt: now() }; await wj(TASKMASTER, d); await ap(AUDIT, `${now()} UPDATE_TASK ${q.body.taskId} actor=${q.body.actorId || 'unknown'}`); r.json({ ok: true }) } catch (e) { r.status(400).json({ ok: false, error: String(e) }) } })
+app.post('/api/tasks/update', async (q, r) => {
+  try {
+    const d = await rj(TASKMASTER, { tasks: [] })
+    const i = (d.tasks || []).findIndex((x) => x.id === q.body.taskId)
+    if (i < 0) throw new Error('task not found')
+    const before = ensureTaskShape(d.tasks[i])
+    const merged = ensureTaskShape({ ...before, ...(q.body.patch || {}), updatedAt: now() })
+    const transition = validateTransition(before, merged)
+    if (!transition.ok) {
+      return r.status(400).json({ ok: false, error: transition.error, code: 'TRANSITION_BLOCKED' })
+    }
+    if (String(merged.ci_status || merged.ciStatus || '').toLowerCase() === 'failing' && normalizeStatus(merged.status) !== 'Blocked') {
+      merged.status = 'Blocked'
+      merged.column = 'Blocked'
+      merged.blockerText = merged.blockerText || 'CI failed after update'
+    }
+    d.tasks[i] = merged
+    await wj(TASKMASTER, d)
+    await ap(AUDIT, `${now()} UPDATE_TASK ${q.body.taskId} actor=${q.body.actorId || 'unknown'}`)
+    r.json({ ok: true, task: merged })
+  } catch (e) {
+    r.status(400).json({ ok: false, error: String(e) })
+  }
+})
+
+app.post('/api/tasks/sync-metadata', async (q, r) => {
+  try {
+    const taskId = String(q.body?.taskId || '').trim()
+    if (!taskId) return r.status(400).json({ ok: false, error: 'taskId required' })
+    const d = await rj(TASKMASTER, { tasks: [] })
+    const i = (d.tasks || []).findIndex((x) => x.id === taskId)
+    if (i < 0) return r.status(404).json({ ok: false, error: 'task not found' })
+    const task = ensureTaskShape(d.tasks[i])
+
+    let prStatus = task.pr_status || 'Open'
+    let ciStatus = task.ci_status || 'Unknown'
+    const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ''
+    const prUrl = String(task.pr_url || '').trim()
+
+    if (prUrl && ghToken) {
+      const m = prUrl.match(/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/i)
+      if (m) {
+        const [, owner, repo, num] = m
+        let headSha = ''
+        const prRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/pulls/${num}`, {
+          headers: { Authorization: `Bearer ${ghToken}`, 'User-Agent': 'consiglio-mission-control' },
+        })
+        if (prRes.ok) {
+          const pr = await prRes.json()
+          prStatus = pr.merged_at ? 'Merged' : String(pr.state || 'open').toLowerCase() === 'open' ? 'Open' : 'Closed'
+          headSha = String(pr?.head?.sha || '')
+        }
+        if (headSha) {
+          const checksRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/commits/${headSha}/check-runs`, {
+            headers: { Authorization: `Bearer ${ghToken}`, 'User-Agent': 'consiglio-mission-control', Accept: 'application/vnd.github+json' },
+          }).catch(() => null)
+          if (checksRes && checksRes.ok) {
+            const checks = await checksRes.json()
+            const runs = Array.isArray(checks.check_runs) ? checks.check_runs : []
+            if (runs.some((x) => String(x.status).toLowerCase() === 'in_progress' || String(x.status).toLowerCase() === 'queued')) ciStatus = 'Running'
+            else if (runs.some((x) => String(x.conclusion).toLowerCase() === 'failure')) ciStatus = 'Failing'
+            else if (runs.length) ciStatus = 'Passing'
+          }
+        }
+      }
+    }
+
+    const next = ensureTaskShape({
+      ...task,
+      pr_status: prStatus,
+      ci_status: ciStatus,
+      deployment_timestamp: task.deployment_timestamp || task.deploymentTimestamp || '',
+      updatedAt: now(),
+    })
+    if (String(next.ci_status || '').toLowerCase() === 'failing') {
+      next.status = 'Blocked'
+      next.column = 'Blocked'
+      next.blockerText = next.blockerText || 'CI failed'
+    }
+    d.tasks[i] = next
+    await wj(TASKMASTER, d)
+    await emitEvent({
+      actor: String(q.body?.actorId || 'operator'),
+      actor_type: 'human',
+      event_type: 'task_metadata_synced',
+      target_type: 'task',
+      target_id: taskId,
+      task_id: taskId,
+      summary: `Synced GitHub/Vercel metadata for ${taskId}`,
+      severity: 'info',
+      metadata: { prStatus, ciStatus },
+    })
+    r.json({ ok: true, task: next })
+  } catch (e) {
+    r.status(400).json({ ok: false, error: String(e) })
+  }
+})
 app.post('/api/tasks/delete', async (q, r) => {
   try {
     const taskId = String(q.body?.taskId || '').trim()

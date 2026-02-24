@@ -25,6 +25,21 @@ export type TaskMasterTask = {
   ownerAgent?: string
   crew?: string
   blockers?: string
+  repo?: string
+  branch?: string
+  branch_name?: string
+  pr_url?: string
+  pr_status?: string
+  ci_status?: string
+  preview_url?: string
+  production_url?: string
+  deployment_timestamp?: string
+  qa_notes?: string
+  security_notes?: string
+  acceptance_criteria?: string
+  evidence_links?: string[]
+  subtasks?: string[]
+  swarm_logs?: string[]
 }
 
 export type TaskMasterData = {
